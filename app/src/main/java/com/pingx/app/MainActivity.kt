@@ -1,5 +1,6 @@
 package com.pingx.app
 
+import android.app.Activity
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -119,7 +120,7 @@ private fun PingXScreen(context: ComponentActivity) {
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == ComponentActivity.RESULT_OK) connectTunnel()
+        if (result.resultCode == Activity.RESULT_OK) connectTunnel()
         else vpnState = "VPN permission was not granted."
     }
 
