@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,11 +25,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
+import com.wireguard.config.Config
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
-import java.net.Socket
 import kotlin.math.abs
 
 private val Navy = Color(0xFF090E1B)
@@ -43,6 +48,11 @@ private data class ResultRow(
 )
 private data class NetChoice(val network: Network, val label: String)
 
+private class PingXTunnel : Tunnel {
+    override fun getName(): String = "PingX"
+    override fun onStateChange(newState: Tunnel.State) { }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,16 +61,87 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PingXScreen(context: Context) {
+private fun PingXScreen(context: ComponentActivity) {
     val scope = rememberCoroutineScope()
+    val backend = remember { GoBackend(context.applicationContext) }
+    val tunnel = remember { PingXTunnel() }
     var game by remember { mutableStateOf("All games") }
     var mode by remember { mutableStateOf("Both available") }
-    var menuOpen by remember { mutableStateOf(false) }
-    var running by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("Ready to test your connection") }
+    var gameMenuOpen by remember { mutableStateOf(false) }
+    var runningTests by remember { mutableStateOf(false) }
+    var testMessage by remember { mutableStateOf("Ready to test your connection") }
     var results by remember { mutableStateOf<List<ResultRow>>(emptyList()) }
+    var wgConfig by remember { mutableStateOf<Config?>(null) }
+    var vpnState by remember { mutableStateOf("No tunnel connected") }
+    var vpnBusy by remember { mutableStateOf(false) }
     val targets = remember {
         listOf(Target("Cloudflare", "1.1.1.1"), Target("Google", "8.8.8.8"), Target("Quad9", "9.9.9.9"))
+    }
+
+    fun connectTunnel() {
+        val cfg = wgConfig
+        if (cfg == null) {
+            vpnState = "Import a valid WireGuard .conf file first."
+            return
+        }
+        scope.launch {
+            vpnBusy = true
+            vpnState = "Starting secure WireGuard tunnel…"
+            try {
+                val state = withContext(Dispatchers.IO) {
+                    backend.setState(tunnel, Tunnel.State.UP, cfg)
+                }
+                vpnState = if (state == Tunnel.State.UP) "Connected • WireGuard active" else "Tunnel did not reach UP state."
+            } catch (e: Exception) {
+                vpnState = "Connection failed: ${e.message ?: "check the configuration and relay"}"
+            } finally {
+                vpnBusy = false
+            }
+        }
+    }
+
+    fun disconnectTunnel() {
+        scope.launch {
+            vpnBusy = true
+            try {
+                withContext(Dispatchers.IO) {
+                    backend.setState(tunnel, Tunnel.State.DOWN, null)
+                }
+                vpnState = "Disconnected"
+            } catch (e: Exception) {
+                vpnState = "Disconnect error: ${e.message ?: "unknown error"}"
+            } finally {
+                vpnBusy = false
+            }
+        }
+    }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == ComponentActivity.RESULT_OK) connectTunnel()
+        else vpnState = "VPN permission was not granted."
+    }
+
+    val configPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val parsed = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { Config.parse(it) }
+                            ?: throw IllegalArgumentException("Cannot open selected file")
+                    }
+                    require(parsed.getPeers().isNotEmpty()) { "Configuration has no [Peer] section." }
+                    wgConfig = parsed
+                    vpnState = "Configuration imported • ${parsed.getPeers().size} peer(s). Ready to connect."
+                } catch (e: Exception) {
+                    wgConfig = null
+                    vpnState = "Invalid WireGuard configuration: ${e.message ?: "could not parse file"}"
+                }
+            }
+        }
     }
 
     MaterialTheme(colorScheme = darkColorScheme(
@@ -72,7 +153,7 @@ private fun PingXScreen(context: Context) {
                 .navigationBarsPadding().padding(horizontal = 18.dp)
         ) {
             Row(
-                Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 18.dp),
+                Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(color = Blue, shape = RoundedCornerShape(13.dp), modifier = Modifier.size(44.dp)) {
@@ -80,96 +161,157 @@ private fun PingXScreen(context: Context) {
                 }
                 Spacer(Modifier.width(11.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("PINGX", fontSize = 23.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
+                    Text("PINGX", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
                     Text("GAMING NETWORK OPTIMIZER", fontSize = 9.sp, color = Muted, letterSpacing = 1.2.sp)
                 }
-                Text("FREE MVP", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                Text("v0.3 BETA", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold)
             }
 
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(13.dp)) {
+                item {
+                    Text("VPN ENGINE • WIREGUARD", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Surface(color = Panel, shape = RoundedCornerShape(20.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Shield, null, tint = Blue, modifier = Modifier.size(28.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Secure tunnel", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                    Text(if (wgConfig == null) "No relay profile imported" else "WireGuard profile ready",
+                                        color = Muted, fontSize = 11.sp)
+                                }
+                                Surface(color = if (vpnState.startsWith("Connected")) Color(0xFF163B35) else Color(0xFF26324A),
+                                    shape = RoundedCornerShape(18.dp)) {
+                                    Text(if (vpnState.startsWith("Connected")) "ACTIVE" else "STANDBY",
+                                        Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        color = if (vpnState.startsWith("Connected")) Green else Muted,
+                                        fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Text(vpnState, color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = { configPicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !vpnBusy
+                            ) {
+                                Icon(Icons.Default.FileOpen, null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (wgConfig == null) "IMPORT WIREGUARD CONFIG (.CONF)" else "REPLACE CONFIGURATION")
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        if (wgConfig == null) {
+                                            vpnState = "Import a valid .conf profile from your VPN relay provider first."
+                                        } else {
+                                            val permissionIntent = VpnService.prepare(context)
+                                            if (permissionIntent != null) vpnPermissionLauncher.launch(permissionIntent)
+                                            else connectTunnel()
+                                        }
+                                    },
+                                    enabled = !vpnBusy && wgConfig != null,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (vpnBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    else Icon(Icons.Default.PlayArrow, null)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("CONNECT")
+                                }
+                                OutlinedButton(
+                                    onClick = { disconnectTunnel() },
+                                    enabled = !vpnBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.Stop, null)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("DISCONNECT")
+                                }
+                            }
+                            Text("PingX uses the official WireGuard tunnel library. A valid server profile is required; no public relay is bundled.",
+                                color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
+                        }
+                    }
+                }
                 item {
                     Text("GAME PROFILE", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     Box {
-                        OutlinedButton(onClick = { menuOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.SportsEsports, null)
+                        OutlinedButton(onClick = { gameMenuOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.SportsEsports, null, tint = Blue)
                             Spacer(Modifier.width(8.dp))
                             Text(game, Modifier.weight(1f), color = Color.White)
                             Icon(Icons.Default.ExpandMore, null)
                         }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenu(expanded = gameMenuOpen, onDismissRequest = { gameMenuOpen = false }) {
                             listOf("All games", "Mobile Legends", "PUBG Mobile", "Free Fire", "Call of Duty Mobile", "Other game")
                                 .forEach { option ->
                                     DropdownMenuItem(text = { Text(option) }, onClick = {
                                         game = option
-                                        menuOpen = false
+                                        gameMenuOpen = false
                                     })
                                 }
                         }
                     }
+                    Text("Game selection is currently a profile label; per-game split routing is a later milestone.",
+                        color = Muted, fontSize = 10.sp)
                 }
                 item {
                     Text("CONNECTION TYPE", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("Both available", "Wi-Fi", "Mobile data").forEach { option ->
-                            FilterChip(
-                                selected = mode == option,
-                                onClick = { mode = option },
-                                label = { Text(option, fontSize = 10.sp) }
-                            )
+                            FilterChip(selected = mode == option, onClick = { mode = option },
+                                label = { Text(option, fontSize = 10.sp) })
                         }
                     }
                 }
                 item {
-                    Surface(color = Panel, shape = RoundedCornerShape(22.dp)) {
-                        Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    Surface(color = Panel, shape = RoundedCornerShape(20.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
                             Text("NETWORK DIAGNOSTICS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("Compare available connections", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(12.dp))
-                            Text("Compare available connections", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                            Text("Tests TCP connection setup time to public endpoints.", color = Muted, fontSize = 11.sp)
-                            Spacer(Modifier.height(16.dp))
                             Button(
                                 onClick = {
-                                    if (!running) {
-                                        running = true
+                                    if (!runningTests) {
+                                        runningTests = true
                                         results = emptyList()
-                                        message = "Checking networks…"
+                                        testMessage = "Checking available networks…"
                                         scope.launch {
                                             val networks = withContext(Dispatchers.IO) { findNetworks(context, mode) }
                                             results = withContext(Dispatchers.IO) {
                                                 networks.flatMap { net -> targets.map { target -> testEndpoint(net, target) } }
                                             }
-                                            running = false
-                                            message = if (networks.isEmpty()) "No matching validated network found."
+                                            runningTests = false
+                                            testMessage = if (networks.isEmpty()) "No matching validated network found."
                                                 else "Finished testing ${networks.size} connection(s)."
                                         }
                                     }
                                 },
-                                enabled = !running,
-                                modifier = Modifier.fillMaxWidth().height(50.dp)
+                                enabled = !runningTests,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                if (running) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                if (runningTests) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                                 else Icon(Icons.Default.NetworkCheck, null)
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (running) "TESTING…" else "TEST CONNECTIONS")
+                                Text(if (runningTests) "TESTING…" else "TEST CONNECTIONS")
                             }
-                            Spacer(Modifier.height(8.dp))
-                            Text(message, color = Muted, fontSize = 10.sp)
+                            Text(testMessage, color = Muted, fontSize = 10.sp)
                         }
                     }
                 }
                 item { Text("ENDPOINT RESULTS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                 if (results.isEmpty()) {
-                    item {
-                        Surface(color = Panel, shape = RoundedCornerShape(15.dp)) {
-                            Text("No results yet. Run a connection test.", Modifier.padding(16.dp), color = Muted)
-                        }
-                    }
+                    item { Text("No results yet. Run a connection test.", color = Muted, fontSize = 11.sp) }
                 } else {
                     items(results) { row ->
                         Surface(color = Panel, shape = RoundedCornerShape(15.dp)) {
                             Column(Modifier.fillMaxWidth().padding(14.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(if (row.network == "Wi-Fi") Icons.Default.Wifi else Icons.Default.SignalCellularAlt, null, tint = Blue)
+                                    Icon(if (row.network == "Wi-Fi") Icons.Default.Wifi else Icons.Default.SignalCellularAlt,
+                                        null, tint = Blue)
                                     Spacer(Modifier.width(9.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(row.name, fontWeight = FontWeight.SemiBold)
@@ -178,8 +320,8 @@ private fun PingXScreen(context: Context) {
                                     Text(row.median?.let { "${it} ms" } ?: "Failed",
                                         color = if (row.median == null) Red else Green, fontWeight = FontWeight.Bold)
                                 }
-                                Spacer(Modifier.height(8.dp))
-                                Text("Jitter estimate: ${row.jitter?.let { "${it} ms" } ?: "--"}   Failed attempts: ${row.failed}%   Success: ${row.successful}/5",
+                                Spacer(Modifier.height(7.dp))
+                                Text("Jitter estimate: ${row.jitter?.let { "${it} ms" } ?: "--"}   Failed: ${row.failed}%   Success: ${row.successful}/5",
                                     color = Muted, fontSize = 10.sp)
                             }
                         }
@@ -187,14 +329,12 @@ private fun PingXScreen(context: Context) {
                 }
                 item {
                     Surface(color = Color(0xFF29243A), shape = RoundedCornerShape(14.dp)) {
-                        Text(
-                            "These are TCP connection-time measurements, not ICMP ping or actual in-game latency. Failed attempts are not packet-loss measurements from a continuous stream. This version does not reroute game traffic.",
-                            Modifier.padding(14.dp), color = Color(0xFFD5C9F4), fontSize = 11.sp
-                        )
+                        Text("TCP connection times are not actual game ping. VPN routing requires a reachable relay and valid keys. Never import a configuration from an untrusted provider.",
+                            Modifier.padding(14.dp), color = Color(0xFFD5C9F4), fontSize = 11.sp)
                     }
                 }
                 item {
-                    Text("PINGX • VERSION 0.2.0", color = Color(0xFF61708A), fontSize = 9.sp,
+                    Text("PINGX • VERSION 0.3.0 BETA", color = Color(0xFF61708A), fontSize = 9.sp,
                         modifier = Modifier.padding(vertical = 12.dp))
                 }
             }
